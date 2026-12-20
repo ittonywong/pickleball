@@ -125,8 +125,10 @@ function placePlayers(){
   const srv = G.servingSide, rcv = 1-srv;
   if(G.mode==='singles'){
     const a = teamPlayers(srv)[0], b = teamPlayers(rcv)[0];
-    a.x = right ? 15 : 5; a.y = srv===SIDE_NEAR ? 45.4 : -1.4;
-    b.x = right ? 5 : 15; b.y = rcv===SIDE_NEAR ? 45.4 : -1.4;
+    // 畫面左右：近端右邊＝畫面右；遠端右邊＝畫面左
+    a.x = (right === (srv===SIDE_NEAR)) ? 15 : 5; a.y = srv===SIDE_NEAR ? 45.4 : -1.4;
+    // 接發球者企喺對角發球區：同發球方一樣係「右邊」或者「左邊」（所以畫面左右相反）
+    b.x = (right === (rcv===SIDE_NEAR)) ? 15 : 5; b.y = rcv===SIDE_NEAR ? 45.4 : -1.4;
     G.server = a;
   }else{
     const st = teamPlayers(srv), rt = teamPlayers(rcv);
@@ -150,12 +152,19 @@ function placePlayers(){
     if(G.openingServe && G.serverIdx===2 && G.curServerId==null) server = rightPlayer;
     st.forEach(p=> p.y = srv===SIDE_NEAR ? 45.4 : -1.4);
     // 接發球：對角嗰位
-    const srvScreenRight = server.x > 10;
-    let recv = rt.find(p=> (p.x>10) !== srvScreenRight) || rt[0];
-    // 先將接發球方擺好左右：保持佢哋上一分嘅左右？簡單處理：接發球者企對角，另一位企另一邊廚房線附近
-    recv.x = srvScreenRight ? 5 : 15;
-    const ro = rt.find(p=>p!==recv);
-    ro.x = srvScreenRight ? 15 : 5;
+    // 接發球方：按接發球隊自己嘅分數排左右（分數雙數時「雙數企右」球員企右邊），唔再靠上一分位置估
+    if(G.rightEven[rcv]==null) G.rightEven[rcv] = rt[0].id;
+    const rEven = G.score[rcv] % 2 === 0;
+    const rEvenRight = rt.find(p=>p.id===G.rightEven[rcv]) || rt[0];
+    const rOddRight = rt.find(p=>p!==rEvenRight);
+    const rRightPlayer = rEven ? rEvenRight : rOddRight;
+    const rLeftPlayer = rRightPlayer===rt[0] ? rt[1] : rt[0];
+    // 發球方喺右邊發球，就由接發球方右邊嗰位接；左邊就由左邊嗰位接（對角）
+    const recv = right ? rRightPlayer : rLeftPlayer;
+    const ro = recv===rRightPlayer ? rLeftPlayer : rRightPlayer;
+    const recvOnScreenRight = (right === (rcv===SIDE_NEAR));
+    recv.x = recvOnScreenRight ? 15 : 5;
+    ro.x = recvOnScreenRight ? 5 : 15;
     recv.y = rcv===SIDE_NEAR ? 45.5 : -1.5;
     ro.y = rcv===SIDE_NEAR ? 44-KIT+0.5 : KIT-0.5;  // 企廚房線附近
     G.server = server; G.curServerId = server.id; G.receiver = recv;
@@ -451,7 +460,7 @@ function humanMove(p, dt, map){
   if(keys[map.u]) dy -= 1;   // 向上＝畫面向上（遠端）
   if(keys[map.d]) dy += 1;
   const n = Math.hypot(dx,dy); if(n>0){dx/=n; dy/=n;}
-  const sp = 15.5;
+  const sp = 21;
   p.x += dx*sp*dt; p.y += dy*sp*dt;
   clampPlayer(p);
 }
@@ -531,7 +540,7 @@ function aiUpdate(p, dt){
       // 可以截擊但廚房入面唔得
     }
     gx += p.err;
-    moveToward(p, gx, gy, dt, p.mate ? 11.2 : 14.6);
+    moveToward(p, gx, gy, dt, p.mate ? 13.5 : 17);
     // 決定打唔打
     if(canReachBall(p,b)){
       const isVolley = G.bounces===0;
@@ -544,7 +553,7 @@ function aiUpdate(p, dt){
         else want = false;
       }
       if(want){
-        if(p.decide < 0){ p.decide = rnd(0.06, 0.16) + (1-DIFF)*0.05; }
+        if(p.decide < 0){ p.decide = rnd(0.03, 0.10) + (1-DIFF)*0.05; }
         p.decide -= dt;
         if(p.decide <= 0){
           // 偶爾漏波
@@ -610,12 +619,12 @@ function update(dt){
         if(keys['ArrowUp']||keys['KeyW']) dy-=1;
         if(keys['ArrowDown']||keys['KeyS']) dy+=1;
         const n=Math.hypot(dx,dy); if(n>0){dx/=n;dy/=n;}
-        p.x += dx*15.5*dt; p.y += dy*15.5*dt; clampPlayer(p);
+        p.x += dx*21*dt; p.y += dy*21*dt; clampPlayer(p);
       }
       // 手機：虛擬搖桿
       if(touchUI.joy.active){
-        p.x += touchUI.joy.dx*15.5*dt;
-        p.y += touchUI.joy.dy*15.5*dt;
+        p.x += touchUI.joy.dx*21*dt;
+        p.y += touchUI.joy.dy*21*dt;
         clampPlayer(p);
       }
       // 手機：喺場地拖動

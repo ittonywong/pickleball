@@ -1,0 +1,1331 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Pickleball 遊戲</title>
+<style>
+  html,body{margin:0;width:100%;height:100%;background:#14202b;color:#f2f2f2;font-family:"Microsoft JhengHei","微軟正黑體","PingFang TC","Noto Sans CJK TC","Noto Sans CJK HK",sans-serif;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;touch-action:none;}
+  canvas{display:block;background:#14202b;touch-action:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+"use strict";
+/* ===================== 基本設定 ===================== */
+let LW = 1280, LH = 760;
+let layoutMode = 'desktop';           // 邏輯畫面大小
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+function fitCanvas(){
+  const s = Math.min(window.innerWidth/LW, window.innerHeight/LH);
+  const dpr = window.devicePixelRatio || 1;
+  cv.style.width = (LW*s)+'px'; cv.style.height = (LH*s)+'px';
+  cv.width = Math.round(LW*s*dpr); cv.height = Math.round(LH*s*dpr);
+  ctx.setTransform(s*dpr,0,0,s*dpr,0,0);
+}
+function fitCanvas(){
+  const s = Math.min(window.innerWidth/LW, window.innerHeight/LH);
+  const dpr = window.devicePixelRatio || 1;
+  const v = viewSize();
+  const sc = Math.min(v.w/LW, v.h/LH);
+  cv.style.width = (LW*sc)+'px'; cv.style.height = (LH*sc)+'px';
+  cv.width = Math.round(LW*sc*dpr); cv.height = Math.round(LH*sc*dpr);
+  ctx.setTransform(sc*dpr,0,0,sc*dpr,0,0);
+}
+function relayout(){ computeLayout(); fitCanvas(); }
+window.addEventListener('resize', relayout);
+window.addEventListener('orientationchange', ()=>setTimeout(relayout, 250));
+if(window.visualViewport) window.visualViewport.addEventListener('resize', relayout);
+
+
+// 場地（英尺）：橫 20，直 44，網喺 y=22，廚房由網起計 7 呎
+const COURT = {L:0, T:50, W:0, H:590};
+COURT.W = COURT.H*20/44; COURT.L = (LW-COURT.W)/2;
+let S = COURT.H/44;                // 每呎像素
+const NET_Y = 22, KIT = 7;
+const NET_H_MID = 34/12, NET_H_POST = 36/12;
+const px = x => COURT.L + x*S;
+const py = y => COURT.T + y*S;   // y=0 遠端底線（畫面上面）
+const ux = X => (X - COURT.L)/S;
+const uy = Y => (Y - COURT.T)/S;
+
+const SIDE_NEAR = 0, SIDE_FAR = 1;   // 近端（下面）＝你隊；遠端（上面）＝對手
+const C = {
+  you:'#ff9f1c', mate:'#3ddc84', opp:'#b388ff', opp2:'#ff5d8f',
+  ball:'#e9ff3d', line:'#ffffff'
+};
+const DIFF = 0.5; // 0 易 … 1 難
+
+/* ===================== 狀態 ===================== */
+const G = {
+  screen:'menu',          // menu | play | over
+  paused:false,
+  mode:'singles',         // singles | doubles
+  local2:false,           // 同機兩人（只限單打）
+  players:[], ball:null,
+  score:[0,0],            // [你隊, 對手]
+  servingSide:SIDE_NEAR,
+  serverIdx:0,            // 雙打：1 或 2
+  turn:null,              // 而家要打波嗰邊
+  bounces:0,              // 落喺 turn 嗰邊嘅彈地次數
+  bounceSide:null,
+  servePending:false,     // 等緊發球
+  serveTarget:null,
+  serveFrom:null,
+  rallyHits:0,
+  lastShot:'',
+  msg:'', msgT:0, big:'', bigT:0,
+  nextDelay:0,            // 一分完之後等幾耐開下一分
+  betweenPoints:false,
+  winner:null,
+  time:0,
+  hitFlash:[],
+};
+const keys = {};
+const mouse = {x:0,y:0,inside:false,clicked:false};
+
+function teamName(side){ return side===SIDE_NEAR ? '你隊' : '對手'; }
+function playerName(p){ return p.name; }
+function sideOf(y){ return y < NET_Y ? SIDE_FAR : SIDE_NEAR; }
+
+/* ===================== 球員 ===================== */
+function mkPlayer(id, side, name, color, control){
+  return {id, side, name, color, control, x:10, y: side===SIDE_NEAR?45.4: -1.4,
+          vx:0, vy:0, swing:0, r:1.0,
+          // AI
+          tx:10, ty:0, err:0, errT:0, react:0, decide:-1, decided:false, choice:false,
+          mate:false};
+}
+function setupPlayers(){
+  const P = [];
+  if(G.mode==='singles'){
+    P.push(mkPlayer(0, SIDE_NEAR, '你', C.you, 'p1'));
+    if(G.local2) P.push(mkPlayer(1, SIDE_FAR, '玩家2', C.opp, 'p2'));
+    else P.push(mkPlayer(1, SIDE_FAR, '電腦', C.opp, 'ai'));
+  }else{
+    P.push(mkPlayer(0, SIDE_NEAR, '你', C.you, 'p1'));
+    const m = mkPlayer(1, SIDE_NEAR, '隊友', C.mate, 'ai'); m.mate = true; P.push(m);
+    P.push(mkPlayer(2, SIDE_FAR, '電腦A', C.opp, 'ai'));
+    P.push(mkPlayer(3, SIDE_FAR, '電腦B', C.opp2, 'ai'));
+  }
+  G.players = P;
+}
+function teamPlayers(side){ return G.players.filter(p=>p.side===side); }
+
+// 邊個企右邊發球區：發球方分數雙數＝右邊，單數＝左邊
+function serverOnRight(){ return G.score[G.servingSide] % 2 === 0; }
+
+// 開分前企位
+function placePlayers(){
+  const right = serverOnRight();
+  const srv = G.servingSide, rcv = 1-srv;
+  if(G.mode==='singles'){
+    const a = teamPlayers(srv)[0], b = teamPlayers(rcv)[0];
+    a.x = right ? 15 : 5; a.y = srv===SIDE_NEAR ? 45.4 : -1.4;
+    b.x = right ? 5 : 15; b.y = rcv===SIDE_NEAR ? 45.4 : -1.4;
+    G.server = a;
+  }else{
+    const st = teamPlayers(srv), rt = teamPlayers(rcv);
+    // 發球隊：分數雙數時，指定嘅「雙數企右」球員企右邊；單數就互換
+    // 第一發球員係嗰陣企喺發球區右邊嗰位；第二發球員係拍檔
+    if(!G.rightEven) G.rightEven = {};
+    if(G.rightEven[srv]==null) G.rightEven[srv] = st[0].id;
+    const evenRight = st.find(p=>p.id===G.rightEven[srv]) || st[0];
+    const oddRight = st.find(p=>p!==evenRight);
+    const rightPlayer = right ? evenRight : oddRight;
+    const leftPlayer = rightPlayer===st[0] ? st[1] : st[0];
+    if(srv===SIDE_NEAR){
+      rightPlayer.x = 15; leftPlayer.x = 5;
+    }else{
+      // 對面望落嚟，佢哋嘅右邊係畫面左邊
+      rightPlayer.x = 5; leftPlayer.x = 15;
+    }
+    let server = (G.serverIdx===1) ? rightPlayer : leftPlayer;
+    if(G.curServerId!=null){ const keep = st.find(p=>p.id===G.curServerId); if(keep) server = keep; }
+    // 開局第一隊只有一個發球員，顯示做第 2 發球員，但由右邊開始
+    if(G.openingServe && G.serverIdx===2 && G.curServerId==null) server = rightPlayer;
+    st.forEach(p=> p.y = srv===SIDE_NEAR ? 45.4 : -1.4);
+    // 接發球：對角嗰位
+    const srvScreenRight = server.x > 10;
+    let recv = rt.find(p=> (p.x>10) !== srvScreenRight) || rt[0];
+    // 先將接發球方擺好左右：保持佢哋上一分嘅左右？簡單處理：接發球者企對角，另一位企另一邊廚房線附近
+    recv.x = srvScreenRight ? 5 : 15;
+    const ro = rt.find(p=>p!==recv);
+    ro.x = srvScreenRight ? 15 : 5;
+    recv.y = rcv===SIDE_NEAR ? 45.5 : -1.5;
+    ro.y = rcv===SIDE_NEAR ? 44-KIT+0.5 : KIT-0.5;  // 企廚房線附近
+    G.server = server; G.curServerId = server.id; G.receiver = recv;
+  }
+  G.players.forEach(p=>{p.vx=0;p.vy=0;p.swing=0;p.decide=-1;p.decided=false;});
+}
+
+function startPoint(){
+  placePlayers();
+  const s = G.server;
+  const b = G.ball = {x:s.x, y: s.side===SIDE_NEAR ? s.y+0.6 : s.y-0.6, z:1.2,
+                      vx:0, vy:0, vz:0, held:true, trail:[]};
+  G.servePending = true;
+  G.betweenPoints = false;
+  G.bounces = 0; G.bounceSide = null;
+  G.turn = 1 - G.servingSide;
+  G.rallyHits = 0;
+  const right = serverOnRight();
+  // 目標發球區
+  let tx0, tx1;
+  if(s.side===SIDE_NEAR){ tx0 = right ? 0 : 10; tx1 = right ? 10 : 20; G.serveTarget = {x0:tx0,x1:tx1,y0:0,y1:NET_Y-KIT}; }
+  else { tx0 = right ? 10 : 0; tx1 = right ? 20 : 10; G.serveTarget = {x0:tx0,x1:tx1,y0:NET_Y+KIT,y1:44}; }
+  G.serveFrom = {x:s.x, y:s.y};
+  if(s.control==='ai'){ G.aiServeT = 1.2; }
+  showMsg(servePrompt(), 999);
+}
+function servePrompt(){
+  const s = G.server;
+  if(s.control==='p1') return mobileUI() ? '你發球：撳右邊「發球」掣' : '你發球：撳 空白鍵 或 滑鼠';
+  if(s.control==='p2') return '玩家2 發球：撳 Enter';
+  return playerName(s) + ' 準備發球…';
+}
+
+function newGame(mode, local2){
+  G.mode = mode; G.local2 = !!local2;
+  setupPlayers();
+  G.score = [0,0];
+  G.servingSide = SIDE_NEAR;
+  G.serverIdx = mode==='doubles' ? 2 : 1;
+  G.openingServe = true;
+  G.rightEven = {};
+  G.curServerId = null;
+  G.screen = 'play'; G.paused = false; G.winner = null;
+  G.big=''; G.bigT=0;
+  startPoint();
+}
+
+/* ===================== 規則：一分結束 ===================== */
+function endRally(winnerSide, reason){
+  if(G.betweenPoints) return;
+  G.betweenPoints = true;
+  G.nextDelay = 2.1;
+  G.msg=''; G.msgT=0;
+  let text = reason;
+  const srvSide = G.servingSide;
+  if(winnerSide === srvSide){
+    G.score[srvSide]++;
+    if(G.mode==='doubles'){
+      // 發球者得分後轉邊
+      swapDoublesServerPositions();
+    }
+    text += '　' + (G.mode==='singles' ? (srvSide===SIDE_NEAR ? '你' : (G.local2?'玩家2':'電腦')) : teamName(srvSide)) + '得分';
+  }else{
+    // 發球方輸咗呢分
+    if(G.mode==='singles'){
+      G.servingSide = 1-srvSide;
+      text += '　換' + (G.servingSide===SIDE_NEAR ? '你' : (G.local2?'玩家2':'電腦')) + '發球';
+    }else{
+      G.openingServe = false;
+      if(G.serverIdx===1){ const st = teamPlayers(G.servingSide); const cur = st.find(p=>p.id===G.curServerId) || st[0]; const partner = st.find(p=>p!==cur); G.curServerId = partner.id; }
+      else { G.curServerId = null; }
+      if(G.serverIdx===1){ G.serverIdx=2; text += '　換第二發球員'; }
+      else { G.servingSide = 1-srvSide; G.serverIdx = 1; text += '　換邊，由' + teamName(G.servingSide) + '發球'; }
+    }
+  }
+  G.big = text; G.bigT = 2.1;
+  // 檢查勝負
+  const a = G.score[0], b = G.score[1];
+  if((a>=11 || b>=11) && Math.abs(a-b)>=2){
+    G.winner = a>b ? 0 : 1;
+    G.nextDelay = 2.2;
+  }
+}
+// 簡單記錄：你隊發球時，得分後發球者左右互換（只影響顯示企位，由分數單雙決定，所以唔使額外處理）
+function swapDoublesServerPositions(){}
+
+function scoreText(){
+  if(G.mode==='singles'){
+    if(G.local2) return '你 ' + G.score[0] + '  :  ' + G.score[1] + ' 玩家2';
+    return '你 ' + G.score[0] + '  :  ' + G.score[1] + ' 電腦';
+  }
+  return '你隊 ' + G.score[G.servingSide===SIDE_NEAR?0:0] + ' - ' + G.score[1] + ' - ' + G.serverIdx;
+}
+function showMsg(t, dur){ G.msg = t; G.msgT = dur; }
+
+/* ===================== 擊球 ===================== */
+function netHeightAt(x){
+  const d = Math.min(1, Math.abs(x-10)/10);
+  return NET_H_MID + (NET_H_POST-NET_H_MID)*d;
+}
+// 計由 (x,y,z) 以飛行時間 T 打去 (tx,ty) 落地所需速度
+function launchTo(b, tx, ty, T, clearH){
+  // 揀一個飛行時間：夠高過網，同時盡量落喺目標
+  const dy = ty - b.y;
+  for(let k=0;k<30;k++){
+    const vy = dy/T;
+    const vz = (0 - b.z + 0.5*GRAV*T*T)/T;
+    const tNet = (NET_Y - b.y)/vy;
+    if(tNet>0 && tNet<T){
+      const zNet = b.z + vz*tNet - 0.5*GRAV*tNet*tNet;
+      const need = clearH != null ? clearH : netHeightAt(b.x + (tx-b.x)*(tNet/T)) + 0.4;
+      if(zNet < need){ T += 0.06; continue; }
+    }
+    break;
+  }
+  b.vx = (tx-b.x)/T;
+  b.vy = dy/T;
+  b.vz = (0 - b.z + 0.5*GRAV*T*T)/T;
+}
+const GRAV = 32.2;
+
+function rnd(a,b){ return a + Math.random()*(b-a); }
+
+function doServe(){
+  const b = G.ball, s = G.server;
+  const tg = G.serveTarget;
+  let tx = rnd(tg.x0+2.0, tg.x1-2.0), ty;
+  if(s.side===SIDE_NEAR) ty = rnd(tg.y0+2.5, tg.y1-2.5); else ty = rnd(tg.y0+2.5, tg.y1-2.5);
+  // 電腦發球偶爾出錯
+  if(s.control==='ai' && Math.random() < 0.06){ tx += rnd(-3,3); ty += (s.side===SIDE_NEAR? -rnd(1,4): rnd(1,4)); }
+  b.held = false; b.z = 1.6;
+  b.x = s.x; b.y = s.side===SIDE_NEAR ? s.y - 1.0 : s.y + 1.0;
+  b.isServe = true; b.lastHitter = s; b.trail=[];
+  const dist = Math.hypot(tx-b.x, ty-b.y);
+  launchTo(b, tx, ty, Math.max(0.95, dist/36), netHeightAt(10)+0.5);
+  G.servePending = false;
+  G.turn = 1 - s.side; G.bounces = 0; G.bounceSide = null;
+  G.rallyHits = 1;
+  s.swing = 0.25;
+  G.msg=''; G.msgT=0;
+  G.players.forEach(p=>{p.decide=-1;p.decided=false;});
+}
+
+function inKitchen(p){
+  if(p.side===SIDE_NEAR) return p.y < NET_Y + KIT - 0.05;
+  return p.y > NET_Y - KIT + 0.05;
+}
+const REACH = 3.1;
+function ballSideNow(b){ return sideOf(b.y); }
+function canReachBall(p, b){
+  if(b.held) return false;
+  if(ballSideNow(b)!==p.side) return false;
+  const d = Math.hypot(b.x-p.x, b.y-p.y);
+  return d <= REACH + 0.9 && b.z < 7.5 && b.z > 0.05;
+}
+// 兩彈規則：發球同接發球之後，要等落地彈一次先可以截擊
+function volleyAllowedNow(){
+  if(G.bounces >= 1) return true;
+  return G.rallyHits >= 3;
+}
+function volleyLegalFor(p){
+  if(G.bounces >= 1) return true;           // 已經彈過，係截擊之前嘅地下波，唔算截擊
+  if(G.rallyHits < 3) return false;         // 兩彈規則
+  if(inKitchen(p)) return false;            // 廚房唔可以截擊
+  return true;
+}
+// 嘗試擊球；返回 true 表示有揮拍（包括犯規）
+function tryHit(p, aim){
+  const b = G.ball;
+  if(G.betweenPoints || G.servePending || G.screen!=='play') return false;
+  if(G.turn !== p.side) return false;
+  if(!canReachBall(p,b)) return false;
+  const isVolley = G.bounces === 0;
+  p.swing = 0.25;
+  if(isVolley && G.rallyHits < 3){
+    endRally(1-p.side, playerName(p) + ' 違規截擊（兩彈規則）'); return true;
+  }
+  if(isVolley && inKitchen(p)){
+    endRally(1-p.side, playerName(p) + ' 喺廚房入面截擊'); return true;
+  }
+  hitBall(p, aim);
+  return true;
+}
+function hitBall(p, aim){
+  const b = G.ball;
+  const opp = 1 - p.side;
+  let tx, ty;
+  if(aim){
+    tx = aim.x; ty = aim.y;
+  }else{
+    // 自動瞄準：打去對面板場，偏向離對手遠啲嘅位置
+    const opps = teamPlayers(opp);
+    let best = null, bestScore = -1;
+    for(let i=0;i<14;i++){
+      const cx = rnd(1.8, 18.2);
+      const cy = opp===SIDE_FAR ? rnd(2.0, 19.5) : rnd(24.5, 42.0);
+      let md = 99; opps.forEach(o=> md = Math.min(md, Math.hypot(o.x-cx,o.y-cy)));
+      // 少少偏好近底線或者空位
+      const sc = md + rnd(0,3.0);
+      if(sc > bestScore){ bestScore = sc; best = {x:cx,y:cy}; }
+    }
+    tx = best.x; ty = best.y;
+    // 誤差：人為操作誤差細，電腦誤差較大
+    let e = p.control==='ai' ? 1.3 + (1-DIFF)*1.2 : 0.7;
+    // 勉強救到嘅波誤差大啲
+    const d = Math.hypot(b.x-p.x,b.y-p.y);
+    if(d > REACH) e += 1.2;
+    tx += rnd(-e,e); ty += rnd(-e,e)*1.3;
+  }
+  const dist = Math.hypot(tx-b.x, ty-b.y);
+  const T = Math.max(0.55, Math.min(1.35, dist/34));
+  b.trail = [];
+  launchTo(b, tx, ty, T, null);
+  b.isServe = false;
+  b.lastHitter = p;
+  G.rallyHits++;
+  G.turn = opp; G.bounces = 0; G.bounceSide = null;
+  G.players.forEach(q=>{q.decide=-1;q.decided=false;});
+  G.hitFlash.push({x:b.x,y:b.y,z:b.z,t:0.25});
+}
+
+/* ===================== 物理 ===================== */
+function stepBall(dt){
+  const b = G.ball;
+  if(!b || b.held || G.betweenPoints) return;
+  const prevY = b.y, prevZ = b.z;
+  b.x += b.vx*dt; b.y += b.vy*dt;
+  b.vz -= GRAV*dt; b.z += b.vz*dt;
+  // 過網檢查
+  if((prevY - NET_Y)*(b.y - NET_Y) < 0 || b.y===NET_Y){
+    const f = (NET_Y - prevY)/(b.y - prevY || 1);
+    const zc = prevZ + (b.z - prevZ)*f;
+    const xc = b.x; // 近似
+    if(b.x < -1.5 || b.x > 21.5){
+      endRally(b.lastHitter.side===undefined?0:1-b.lastHitter.side, '球出界（網柱外）'); return;
+    }
+    if(zc < netHeightAt(xc)){
+      endRally(1-b.lastHitter.side, b.isServe ? '發球落網' : '球落網'); return;
+    }
+  }
+  if(b.z <= 0 && b.vz < 0){
+    b.z = 0;
+    onBounce(b);
+    if(G.betweenPoints) return;
+    b.vz = -b.vz * 0.62;
+    b.vx *= 0.82; b.vy *= 0.82;
+    if(b.vz < 1.0) b.vz = 0;
+  }
+  b.trail.push({x:b.x,y:b.y,z:b.z}); if(b.trail.length>14) b.trail.shift();
+  // 飛出好遠都未落地（理論上唔會）
+}
+function inBox(x,y,x0,x1,y0,y1){ const e=0.02; return x>=x0-e && x<=x1+e && y>=y0-e && y<=y1+e; }
+function onBounce(b){
+  const side = sideOf(b.y);
+  const hitter = b.lastHitter;
+  if(b.isServe){
+    const tg = G.serveTarget;
+    if(side === hitter.side){ endRally(1-hitter.side, '發球落網'); return; }
+    if(!inBox(b.x,b.y,tg.x0,tg.x1,tg.y0,tg.y1)){
+      let why = '發球出界';
+      const inKitchenZone = (side===SIDE_FAR) ? (b.y > NET_Y-KIT && b.y < NET_Y) : (b.y < NET_Y+KIT && b.y > NET_Y);
+      if(inKitchenZone && b.x>=0 && b.x<=20) why = '發球落廚房（犯規）';
+      else if(b.x>=0 && b.x<=20 && b.y>=0 && b.y<=44) why = '發球冇入對角發球區';
+      endRally(1-hitter.side, why); return;
+    }
+    b.isServe = false;
+    G.bounces = 1; G.bounceSide = side;
+    return;
+  }
+  if(side === hitter.side){
+    endRally(1-hitter.side, '球冇過網'); return;
+  }
+  const inside = b.x>=-0.02 && b.x<=20.02 && b.y>=-0.02 && b.y<=44.02;
+  if(G.bounces===0){
+    if(!inside){ endRally(1-hitter.side, '球出界'); return; }
+    G.bounces = 1; G.bounceSide = side; return;
+  }else{
+    // 第二次落地
+    endRally(hitter.side, '球彈兩次'); return;
+  }
+}
+
+/* ===================== 移動 ===================== */
+function clampPlayer(p){
+  p.x = Math.max(-3, Math.min(23, p.x));
+  if(p.side===SIDE_NEAR) p.y = Math.max(NET_Y + 0.6, Math.min(52, p.y));
+  else p.y = Math.max(-8, Math.min(NET_Y - 0.6, p.y));
+}
+function humanMove(p, dt, map){
+  let dx=0, dy=0;
+  if(keys[map.l]) dx -= 1;
+  if(keys[map.r]) dx += 1;
+  if(keys[map.u]) dy -= 1;   // 向上＝畫面向上（遠端）
+  if(keys[map.d]) dy += 1;
+  const n = Math.hypot(dx,dy); if(n>0){dx/=n; dy/=n;}
+  const sp = 15.5;
+  p.x += dx*sp*dt; p.y += dy*sp*dt;
+  clampPlayer(p);
+}
+const MAP_ARROWS = {l:'ArrowLeft', r:'ArrowRight', u:'ArrowUp', d:'ArrowDown'};
+const MAP_WASD = {l:'KeyA', r:'KeyD', u:'KeyW', d:'KeyS'};
+
+// 預測球落地點（第一次落地）或者而家位置
+function predictLanding(b){
+  // 模擬
+  let x=b.x, y=b.y, z=b.z, vx=b.vx, vy=b.vy, vz=b.vz;
+  const dt=1/120;
+  for(let i=0;i<600;i++){
+    x+=vx*dt; y+=vy*dt; vz-=GRAV*dt; z+=vz*dt;
+    if(z<=0 && vz<0) return {x,y,t:i*dt};
+  }
+  return {x,y,t:1};
+}
+// 預測球彈起之後去到某個高度嘅位置（方便 AI 揀擊球點）
+function predictAfterBounce(b, delay){
+  const L = predictLanding(b);
+  return L;
+}
+
+function aiUpdate(p, dt){
+  const b = G.ball;
+  const home = p.side===SIDE_NEAR ? 38 : 6;
+  let tx = p.tx, ty = p.ty;
+  const myTurn = G.turn===p.side && !G.servePending && !G.betweenPoints;
+  if(G.betweenPoints || G.servePending){
+    // 返企位
+    tx = p.x; ty = p.y;
+    moveToward(p, tx, ty, dt, 10);
+    return;
+  }
+  if(myTurn){
+    // 揀邊個隊友接
+    const mates = teamPlayers(p.side);
+    let target;
+    if(G.bounces===0){
+      const L = predictLanding(b);
+      target = {x:L.x, y:L.y};
+    }else{
+      target = {x:b.x + b.vx*0.18, y:b.y + b.vy*0.18};
+    }
+    let taker = mates[0];
+    if(mates.length>1){
+      let bd = 1e9;
+      mates.forEach(m=>{ const d = Math.hypot(m.x-target.x, m.y-target.y) + (m.control!=='ai'? 1.5:0); if(d<bd){bd=d; taker=m;} });
+    }
+    if(taker!==p){
+      // 唔係我接：企返自己半邊
+      const hx = mates.indexOf(p)===0 ? (p.x<10?5:5) : 15;
+      let sideX = p.homeX != null ? p.homeX : (p.x < 10 ? 5.5 : 14.5);
+      moveToward(p, sideX, p.side===SIDE_NEAR ? 33 : 11, dt, 11);
+      return;
+    }
+    // 反應延遲
+    p.react -= dt;
+    // 目標：如果要等彈地，企喺落點後面少少；如果可以截擊，可以行前
+    const L = predictLanding(b);
+    const mustWait = !volleyAllowedNow();
+    let gx = L.x, gy = L.y;
+    if(sideOf(L.x===undefined?0:L.y)!==p.side){
+      // 落點唔喺我哋半場（例如會出界），照跟
+    }
+    const back = p.side===SIDE_NEAR ? 1 : -1;
+    if(G.bounces>=1){
+      gx = b.x + b.vx*0.12; gy = b.y + b.vy*0.12;
+    }else if(mustWait){
+      gy = L.y + back*1.3;
+    }else{
+      // 可以截擊：如果落點深，就喺彈地前或者彈地後打；簡單：行去落點
+      gy = L.y + back*0.8;
+    }
+    // 如果截擊唔合法因為喺廚房，而且波未彈，退到廚房線外
+    if(G.bounces===0 && G.rallyHits>=2 && !mustWait){
+      // 可以截擊但廚房入面唔得
+    }
+    gx += p.err;
+    moveToward(p, gx, gy, dt, p.mate ? 11.2 : 14.6);
+    // 決定打唔打
+    if(canReachBall(p,b)){
+      const isVolley = G.bounces===0;
+      let want = false;
+      if(!isVolley){
+        // 地下波：等波彈起喺舒服高度先打，或者就快落地前都打
+        want = (b.z < 3.6) ;
+      }else{
+        if(volleyLegalFor(p)) want = true;
+        else want = false;
+      }
+      if(want){
+        if(p.decide < 0){ p.decide = rnd(0.06, 0.16) + (1-DIFF)*0.05; }
+        p.decide -= dt;
+        if(p.decide <= 0){
+          // 偶爾漏波
+          if(!p.decided){
+            p.decided = true;
+            p.choice = Math.random() > (p.mate ? 0.16 : 0.06);
+          }
+          if(p.choice){
+            // 如果因為廚房唔可以截擊，退後
+            tryHit(p, null);
+          }
+        }
+      }
+    }
+    // 廚房入面又要等彈地：如果波會喺前面，留喺度；截擊非法時唔好向前衝入廚房？AI 可以入廚房打地下波，合法。
+  }else{
+    // 對方打緊：企位
+    let hx;
+    const mates = teamPlayers(p.side);
+    if(mates.length>1){ hx = (p.x < 10) ? 5.5 : 14.5; if(mates[0]===p) hx = p.homeSide==='L'?5.5: (p.homeSide==='R'?14.5:hx);}
+    else hx = 10 + (b.x-10)*0.35;
+    // 多數企廚房線附近，深波就退
+    let hy = p.side===SIDE_NEAR ? NET_Y + KIT + 1.5 : NET_Y - KIT - 1.5;
+    if(mates.length===1){ hy = p.side===SIDE_NEAR ? 35 : 9; }
+    moveToward(p, hx, hy, dt, 10.5);
+  }
+}
+function moveToward(p, tx, ty, dt, sp){
+  const dx = tx-p.x, dy = ty-p.y, d = Math.hypot(dx,dy);
+  if(d < 0.15) return;
+  const step = Math.min(d, sp*dt);
+  p.x += dx/d*step; p.y += dy/d*step;
+  clampPlayer(p);
+}
+
+/* ===================== 主更新 ===================== */
+function update(dt){
+  G.time += dt;
+  if(G.screen!=='play' || G.paused) { mouse.clicked=false; return; }
+  if(G.msgT>0 && G.msgT<900){ G.msgT -= dt; if(G.msgT<=0) G.msg=''; }
+  if(G.bigT>0){ G.bigT -= dt; }
+  G.hitFlash.forEach(h=>h.t-=dt); G.hitFlash = G.hitFlash.filter(h=>h.t>0);
+
+  if(G.betweenPoints){
+    G.nextDelay -= dt;
+    if(G.nextDelay<=0){
+      if(G.winner!==null){ G.screen='over'; }
+      else startPoint();
+    }
+    mouse.clicked=false;
+    return;
+  }
+
+  // 人類移動
+  for(const p of G.players){
+    if(p.control==='p1'){
+      // 單人：方向鍵或 WASD 都可以；同機兩人：你用 WASD
+      if(G.local2) humanMove(p, dt, MAP_WASD);
+      else {
+        let dx=0, dy=0;
+        if(keys['ArrowLeft']||keys['KeyA']) dx-=1;
+        if(keys['ArrowRight']||keys['KeyD']) dx+=1;
+        if(keys['ArrowUp']||keys['KeyW']) dy-=1;
+        if(keys['ArrowDown']||keys['KeyS']) dy+=1;
+        const n=Math.hypot(dx,dy); if(n>0){dx/=n;dy/=n;}
+        p.x += dx*15.5*dt; p.y += dy*15.5*dt; clampPlayer(p);
+      }
+      // 手機：虛擬搖桿
+      if(touchUI.joy.active){
+        p.x += touchUI.joy.dx*15.5*dt;
+        p.y += touchUI.joy.dy*15.5*dt;
+        clampPlayer(p);
+      }
+      // 手機：喺場地拖動
+      if(touchUI.drag.active && (touchUI.drag.dx || touchUI.drag.dy)){
+        p.x += touchUI.drag.dx;
+        p.y += touchUI.drag.dy;
+        touchUI.drag.dx = 0; touchUI.drag.dy = 0;
+        clampPlayer(p);
+      }
+    }else if(p.control==='p2'){
+      humanMove(p, dt, MAP_ARROWS);
+    }
+  }
+  // 發球階段：發球員跟住企位，波跟住發球員
+  if(G.servePending){
+    const s = G.server, b = G.ball;
+    b.x = s.x; b.y = s.side===SIDE_NEAR ? s.y - 1.0 : s.y + 1.0; b.z = 1.4;
+    if(s.control==='ai'){
+      G.aiServeT -= dt;
+      if(G.aiServeT<=0) doServe();
+    }
+  }else{
+    stepBall(dt);
+  }
+  for(const p of G.players){ if(p.control==='ai') aiUpdate(p, dt); if(p.swing>0) p.swing-=dt; }
+  // AI 誤差隨時間變
+  mouse.clicked = false;
+}
+
+/* ===================== 輸入 ===================== */
+const buttons = []; // {x,y,w,h,label,fn,show}
+function addBtn(x,y,w,h,label,fn,visible){ buttons.push({x,y,w,h,label,fn,visible}); }
+
+window.addEventListener('keydown', e=>{
+  if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space'].includes(e.code)) e.preventDefault();
+  if(e.repeat) { keys[e.code]=true; return; }
+  keys[e.code]=true;
+  if(G.screen==='menu'){
+    if(e.code==='Digit1'||e.code==='Numpad1') newGame('singles', false);
+    if(e.code==='Digit2'||e.code==='Numpad2') newGame('doubles', false);
+    if(e.code==='Digit3'||e.code==='Numpad3') newGame('singles', true);
+    return;
+  }
+  if(e.code==='KeyP' || e.code==='Escape'){ if(G.screen==='play') G.paused=!G.paused; return; }
+  if(e.code==='KeyR'){ newGame(G.mode, G.local2); return; }
+  if(G.screen==='over'){
+    if(e.code==='Space'||e.code==='Enter') newGame(G.mode, G.local2);
+    return;
+  }
+  if(G.paused) return;
+  if(e.code==='Space') humanAction('p1', false);
+  if(e.code==='Enter'||e.code==='NumpadEnter') humanAction(G.local2?'p2':'p1', false);
+});
+window.addEventListener('keyup', e=>{ keys[e.code]=false; });
+window.addEventListener('blur', ()=>{ for(const k in keys) keys[k]=false; if(G.screen==='play') G.paused=true; });
+
+function canvasPos(e){
+  const r = cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)/r.width*LW, y:(e.clientY-r.top)/r.height*LH};
+}
+function inCircle(c,p){ return Math.hypot(p.x-c.x, p.y-c.y) <= c.r*1.15; }
+function onCourtArea(p){
+  return p.x >= COURT.L-46 && p.x <= COURT.L+COURT.W+46 && p.y >= COURT.T-16 && p.y <= COURT.T+COURT.H+16;
+}
+function setJoy(p){
+  const j = touchUI.joy;
+  let dx = p.x - j.bx, dy = p.y - j.by;
+  const d = Math.hypot(dx,dy);
+  const max = j.R;
+  if(d > max){ dx = dx/d*max; dy = dy/d*max; }
+  j.kx = j.bx + dx; j.ky = j.by + dy;
+  const mag = Math.min(1, d/max);
+  if(mag < 0.16){ j.dx = 0; j.dy = 0; }
+  else { j.dx = (dx/(d||1))*mag; j.dy = (dy/(d||1))*mag; }
+}
+function resetJoy(){
+  const j = touchUI.joy;
+  j.active=false; j.id=null; j.dx=0; j.dy=0; j.kx=j.bx; j.ky=j.by;
+}
+
+cv.addEventListener('pointermove', e=>{
+  const p = canvasPos(e);
+  if(e.pointerType === 'mouse'){
+    mouse.x=p.x; mouse.y=p.y; mouse.inside=true;
+    cv.style.cursor = buttons.some(b=>b.visible() && hit(b,p)) ? 'pointer' : 'default';
+  }
+  if(touchUI.joy.active && e.pointerId === touchUI.joy.id){ setJoy(p); e.preventDefault(); }
+  if(touchUI.drag.active && e.pointerId === touchUI.drag.id){
+    const ddx = ux(p.x) - ux(touchUI.drag.lx);
+    const ddy = uy(p.y) - uy(touchUI.drag.ly);
+    touchUI.drag.dx += ddx; touchUI.drag.dy += ddy;
+    touchUI.drag.lx = p.x; touchUI.drag.ly = p.y;
+    e.preventDefault();
+  }
+});
+
+cv.addEventListener('pointerdown', e=>{
+  e.preventDefault();
+  try { cv.setPointerCapture(e.pointerId); } catch(err){}
+  const p = canvasPos(e);
+  mouse.x=p.x; mouse.y=p.y; mouse.inside = e.pointerType==='mouse';
+  for(const b of buttons){ if(b.visible() && hit(b,p)){ b.fn(); return; } }
+  const touchLike = e.pointerType !== 'mouse';
+  if(mobileUI() && G.screen==='play' && !G.paused && touchLike){
+    if(inCircle(touchUI.hit, p)){
+      touchUI.hit.down = true; touchUI.hit.id = e.pointerId;
+      humanAction('p1', false);
+      return;
+    }
+    const j = touchUI.joy;
+    if(Math.hypot(p.x-j.bx, p.y-j.by) <= j.R*1.55 && !j.active){
+      j.active = true; j.id = e.pointerId;
+      setJoy(p);
+      return;
+    }
+    if(onCourtArea(p) && !touchUI.drag.active){
+      touchUI.drag.active = true; touchUI.drag.id = e.pointerId;
+      touchUI.drag.lx = p.x; touchUI.drag.ly = p.y;
+      touchUI.drag.dx = 0; touchUI.drag.dy = 0;
+      return;
+    }
+    return;
+  }
+  if(G.screen==='play' && !G.paused && !touchLike) humanAction('p1', true);
+});
+
+function endPointer(e){
+  if(touchUI.joy.active && e.pointerId === touchUI.joy.id) resetJoy();
+  if(touchUI.drag.active && e.pointerId === touchUI.drag.id){ touchUI.drag.active=false; touchUI.drag.id=null; touchUI.drag.dx=0; touchUI.drag.dy=0; }
+  if(touchUI.hit.down && e.pointerId === touchUI.hit.id){ touchUI.hit.down=false; touchUI.hit.id=null; }
+}
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+cv.addEventListener('lostpointercapture', endPointer);
+
+// 防止手機瀏覽器拖畫面、雙擊放大、長按選取
+['touchstart','touchmove','touchend','gesturestart','gesturechange'].forEach(ev=>{
+  document.addEventListener(ev, e=>{ if(e.cancelable) e.preventDefault(); }, {passive:false});
+});
+document.addEventListener('dblclick', e=>e.preventDefault());
+document.addEventListener('contextmenu', e=>e.preventDefault());
+function hit(b,p){ return p.x>=b.x && p.x<=b.x+b.w && p.y>=b.y && p.y<=b.y+b.h; }
+
+function humanAction(which, fromMouse){
+  const p = G.players.find(q=>q.control===which);
+  if(!p) return;
+  if(G.servePending){
+    if(G.server===p) doServe();
+    return;
+  }
+  if(G.betweenPoints) return;
+  let aim = null;
+  if(fromMouse && mouse.inside){
+    const mx = ux(mouse.x), my = uy(mouse.y);
+    // 只限滑鼠喺對方半場附近先用嚟瞄準
+    const oppSide = 1-p.side;
+    const inOpp = oppSide===SIDE_FAR ? (my < NET_Y + 1 && my > -6) : (my > NET_Y - 1 && my < 50);
+    if(inOpp && mx>-4 && mx<24){
+      aim = {x:mx, y:my};
+      // 限制瞄準唔好離譜
+      aim.x = Math.max(-2, Math.min(22, aim.x));
+    }
+  }
+  tryHit(p, aim);
+}
+
+/* ===================== 畫面 ===================== */
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function text(t,x,y,size,color,align,bold){
+  ctx.font = (bold?'bold ':'') + size + 'px "Microsoft JhengHei","微軟正黑體","PingFang TC","Noto Sans CJK TC","Noto Sans CJK HK",sans-serif';
+  ctx.fillStyle = color; ctx.textAlign = align||'left'; ctx.textBaseline='middle';
+  ctx.fillText(t,x,y);
+}
+function drawButton(b){
+  const hov = mouse.inside && hit(b, mouse);
+  rr(b.x,b.y,b.w,b.h,10);
+  ctx.fillStyle = hov ? '#3b82c4' : '#2563a6'; ctx.fill();
+  ctx.lineWidth=2; ctx.strokeStyle='#9cc7ee'; ctx.stroke();
+  text(b.label, b.x+b.w/2, b.y+b.h/2+1, 22, '#fff', 'center', true);
+}
+
+function drawCourt(){
+  // 外圍
+  ctx.fillStyle = '#1d3b2a';
+  ctx.fillRect(COURT.L-50, COURT.T-18, COURT.W+100, COURT.H+36);
+  // 場地
+  ctx.fillStyle = '#2f6fb0';
+  ctx.fillRect(COURT.L, COURT.T, COURT.W, COURT.H);
+  // 廚房
+  ctx.fillStyle = '#3f8f5a';
+  ctx.fillRect(COURT.L, py(NET_Y-KIT), COURT.W, KIT*S);
+  ctx.fillRect(COURT.L, py(NET_Y), COURT.W, KIT*S);
+  // 線
+  ctx.strokeStyle = C.line; ctx.lineWidth = 3;
+  ctx.strokeRect(COURT.L, COURT.T, COURT.W, COURT.H);
+  const line=(x0,y0,x1,y1)=>{ctx.beginPath();ctx.moveTo(px(x0),py(y0));ctx.lineTo(px(x1),py(y1));ctx.stroke();};
+  line(0, NET_Y+KIT, 20, NET_Y+KIT);
+  line(0, NET_Y-KIT, 20, NET_Y-KIT);
+  line(10, 0, 10, NET_Y-KIT);
+  line(10, NET_Y+KIT, 10, 44);
+  // 網
+  ctx.fillStyle = 'rgba(20,20,20,0.85)';
+  ctx.fillRect(COURT.L-16, py(NET_Y)-5, COURT.W+32, 10);
+  ctx.fillStyle = '#dddddd';
+  for(let X=COURT.L-14; X<COURT.L+COURT.W+14; X+=8) ctx.fillRect(X, py(NET_Y)-4, 2, 8);
+  ctx.fillStyle = '#444';
+  ctx.fillRect(COURT.L-22, py(NET_Y)-9, 8, 18);
+  ctx.fillRect(COURT.L+COURT.W+14, py(NET_Y)-9, 8, 18);
+
+  // 場地標籤
+  ctx.save();
+  ctx.globalAlpha = 0.92;
+  text('廚 房', px(5), py(NET_Y+KIT/2), 22, '#eaffea', 'center', true);
+  text('廚 房', px(15), py(NET_Y-KIT/2), 22, '#eaffea', 'center', true);
+  text('發球區', px(5), py(37.5), 20, 'rgba(255,255,255,0.85)', 'center', true);
+  text('發球區', px(15), py(37.5), 20, 'rgba(255,255,255,0.85)', 'center', true);
+  text('發球區', px(5), py(6.5), 20, 'rgba(255,255,255,0.85)', 'center', true);
+  text('發球區', px(15), py(6.5), 20, 'rgba(255,255,255,0.85)', 'center', true);
+  ctx.restore();
+  // 網字：放喺網右邊外面
+  if(!(mobileUI() && layoutMode==='landscape')) text('網', COURT.L+COURT.W+40, py(NET_Y), mobileUI()?16:22, '#ffffff', 'center', true);
+  else text('網', COURT.L-28, py(NET_Y), 16, '#ffffff', 'center', true);
+
+  // 發球目標區高亮
+  if(G.servePending && G.serveTarget && G.screen==='play' && !G.betweenPoints){
+    const t = G.serveTarget;
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.15*Math.sin(G.time*5);
+    ctx.fillStyle = '#ffe14d';
+    ctx.fillRect(px(t.x0), py(t.y0), (t.x1-t.x0)*S, (t.y1-t.y0)*S);
+    ctx.restore();
+    ctx.lineWidth=4; ctx.strokeStyle='#ffe14d';
+    ctx.strokeRect(px(t.x0), py(t.y0), (t.x1-t.x0)*S, (t.y1-t.y0)*S);
+  }
+}
+
+function drawShadow(x,y,z,r){
+  ctx.fillStyle='rgba(0,0,0,0.28)';
+  ctx.beginPath(); ctx.ellipse(px(x)+z*1.2, py(y)+z*1.2, r*S, r*S*0.8, 0, 0, Math.PI*2); ctx.fill();
+}
+function drawPlayers(){
+  for(const p of G.players){
+    drawShadow(p.x,p.y,0,0.9);
+    const X=px(p.x), Y=py(p.y), R=p.r*S*0.95;
+    ctx.beginPath(); ctx.arc(X,Y,R,0,Math.PI*2);
+    ctx.fillStyle=p.color; ctx.fill();
+    ctx.lineWidth=3; ctx.strokeStyle = p.swing>0 ? '#ffffff' : '#1b1b1b'; ctx.stroke();
+    // 球拍
+    const dir = p.side===SIDE_NEAR ? -1 : 1;
+    ctx.save(); ctx.translate(X + R*0.9, Y + dir*R*0.6);
+    ctx.rotate(p.swing>0 ? 0.8 : 0.2);
+    ctx.fillStyle='#222'; ctx.fillRect(-3, dir*8, 6, dir*10);
+    ctx.beginPath(); ctx.ellipse(0,0,8,11,0,0,Math.PI*2); ctx.fillStyle = p.swing>0?'#fff7b0':'#f4f4f4'; ctx.fill(); ctx.strokeStyle='#333'; ctx.lineWidth=2; ctx.stroke();
+    ctx.restore();
+    // 名：放喺場地外面左右兩邊，避免遮住場地字
+    const leftSide = p.x < 10;
+    const lx = leftSide ? COURT.L - 14 : COURT.L + COURT.W + 14;
+    let ly = Y;
+    // 同一邊如果兩個人太近，上下錯開
+    for(const q of G.players){
+      if(q!==p && q.id < p.id && (q.x<10)===leftSide && Math.abs(py(q.y)-Y) < 24) ly = Y + 26;
+    }
+    ly = Math.max(16, Math.min(LH-16, ly));
+    if(mobileUI()){
+      const limit = Math.min(touchUI.joy.by, touchUI.hit.y) - Math.max(touchUI.joy.R, touchUI.hit.r) - 28;
+      ly = Math.min(ly, limit);
+      ly = Math.max((layoutMode==='portrait'?100:56), ly);
+    }
+    text(p.name, lx, ly, mobileUI()?15:18, p.color, leftSide ? 'right' : 'left', true);
+    if(G.servePending && G.server===p){
+      text('▼發球', lx, ly + 18, mobileUI()?13:15, '#ffe14d', leftSide ? 'right' : 'left', true);
+    }
+  }
+}
+function drawBall(){
+  const b = G.ball; if(!b) return;
+  if(!b.held){
+    for(const t of b.trail){
+      drawShadowDot(t);
+    }
+  }
+  drawShadow(b.x,b.y,b.z,0.38);
+  const X = px(b.x) + b.z*1.2, Y = py(b.y) + b.z*1.2 - 0; // 高度向上（畫面）偏移
+  const r = 0.42*S*(1+b.z*0.03);
+  ctx.beginPath(); ctx.arc(X, Y - b.z*2.2, r, 0, Math.PI*2);
+  ctx.fillStyle=C.ball; ctx.fill(); ctx.lineWidth=2; ctx.strokeStyle='#556b00'; ctx.stroke();
+  ctx.fillStyle='rgba(80,100,0,0.55)';
+  ctx.beginPath(); ctx.arc(X-2, Y-b.z*2.2-1, 1.6,0,Math.PI*2); ctx.arc(X+3, Y-b.z*2.2+2,1.6,0,Math.PI*2); ctx.fill();
+  for(const h of G.hitFlash){
+    ctx.beginPath(); ctx.arc(px(h.x)+h.z*1.2, py(h.y)-h.z*1.0, (0.3-h.t)*60+10, 0, Math.PI*2);
+    ctx.strokeStyle='rgba(255,255,255,'+(h.t*3)+')'; ctx.lineWidth=3; ctx.stroke();
+  }
+}
+function drawShadowDot(t){
+  ctx.fillStyle='rgba(255,255,255,0.10)';
+  ctx.beginPath(); ctx.arc(px(t.x), py(t.y), 2.5, 0, Math.PI*2); ctx.fill();
+}
+
+function drawHUD(){
+  // 左邊資料板
+  const x0 = 20, w = 330;
+  rr(x0, 20, w, 720, 14); ctx.fillStyle='#1b2c3b'; ctx.fill();
+  const modeTxt = G.mode==='doubles' ? '雙打' : (G.local2 ? '單打（同機兩人）' : '單打');
+  text('Pickleball', x0+w/2, 58, 34, '#ffe14d', 'center', true);
+  text(modeTxt, x0+w/2, 98, 24, '#ffffff', 'center', true);
+  // 分數
+  rr(x0+16, 122, w-32, 120, 10); ctx.fillStyle='#0f1b26'; ctx.fill();
+  text('分數', x0+w/2, 142, 18, '#9cc7ee', 'center');
+  if(G.mode==='singles'){
+    text(G.local2?'你':'你', x0+80, 180, 22, C.you, 'center', true);
+    text(G.local2?'玩家2':'電腦', x0+w-80, 180, 22, C.opp, 'center', true);
+    text(G.score[0] + '  :  ' + G.score[1], x0+w/2, 214, 40, '#ffffff', 'center', true);
+  }else{
+    text('你隊', x0+62, 176, 20, C.you, 'center', true);
+    text('對手', x0+150, 176, 20, C.opp, 'center', true);
+    text('發球', x0+250, 176, 20, '#ffe14d', 'center', true);
+    text(String(G.score[0]), x0+62, 214, 40, '#ffffff', 'center', true);
+    text('-', x0+106, 214, 34, '#ffffff', 'center', true);
+    text(String(G.score[1]), x0+150, 214, 40, '#ffffff', 'center', true);
+    text('-', x0+200, 214, 34, '#ffffff', 'center', true);
+    text(String(G.serverIdx), x0+250, 214, 40, '#ffe14d', 'center', true);
+  }
+  // 發球資料
+  let sv = '';
+  if(G.server) sv = '而家發球：' + playerName(G.server) + (G.servingSide===SIDE_NEAR ? '（你隊）' : '（對手）');
+  if(G.mode==='singles' && G.server) sv = '而家發球：' + playerName(G.server);
+  text(sv, x0+w/2, 262, 20, '#ffe14d', 'center', true);
+  if(G.mode==='doubles'){
+    text('分數次序：發球方 - 接發球方 - 第幾發球員', x0+w/2, 288, 15, '#c9d6e2', 'center');
+  }else{
+    text('只有發球方贏波先得分', x0+w/2, 288, 16, '#c9d6e2', 'center');
+  }
+  // 操作
+  let y = 320;
+  text('操作方法', x0+24, y, 22, '#9cc7ee', 'left', true); y+=34;
+  const lines = G.local2 ? [
+    '你：W A S D 移動',
+    '你：空白鍵 擊球／發球',
+    '玩家2：方向鍵 移動',
+    '玩家2：Enter 擊球／發球',
+  ] : [
+    '移動：方向鍵 或 W A S D',
+    '擊球／發球：空白鍵 或 滑鼠',
+    '滑鼠擊球：撳對方場地邊度，',
+    '　　　　　就打去嗰度',
+  ];
+  lines.push('暫停：P 或 Esc');
+  lines.push('重新開始：R');
+  for(const l of lines){ text(l, x0+24, y, 19, '#ffffff', 'left'); y+=28; }
+  y += 6;
+  text('簡單規則', x0+24, y, 22, '#9cc7ee', 'left', true); y+=32;
+  const rules = [
+    '• 發球要斜線入對角發球區',
+    '• 黃色框＝今次要發入嘅區域',
+    '• 開波頭兩下要等彈地先打',
+    '• 之後可以截擊，但唔可以',
+    '　喺廚房入面截擊',
+    '• 出界、落網、彈兩次＝失分',
+    '• 先到 11 分，要贏多 2 分',
+  ];
+  for(const l of rules){ text(l, x0+24, y, 18, '#e6eef5', 'left'); y+=26; }
+
+  // 右邊按鈕
+  // buttons drawn separately
+  // 提示訊息（場地上方）
+}
+function drawSideButtons(){
+  for(const b of buttons){ if(b.x > 950 && b.visible()) drawButton(b); }
+  // 右邊說明
+  if(G.screen!=='menu'){
+    const x0=975;
+    rr(x0, 330, 285, 300, 14); ctx.fillStyle='#1b2c3b'; ctx.fill();
+    text('提示', x0+20, 358, 22, '#9cc7ee', 'left', true);
+    const tips = [
+      '行近個波先撳擊球，',
+      '太遠會揮空。',
+      '',
+      '波彈起之後再打，',
+      '就唔算截擊。',
+      '',
+      '雙打時隊友係電腦，',
+      '會自動幫手走位。',
+    ];
+    let y=392;
+    for(const t of tips){ text(t, x0+20, y, 19, '#ffffff', 'left'); y+=28; }
+  }
+}
+
+function drawOverlayMsg(){
+  if(G.screen!=='play') return;
+  if(G.msg && !G.betweenPoints){
+    const t = G.msg;
+    ctx.font = 'bold 24px "Microsoft JhengHei","微軟正黑體","Noto Sans CJK TC",sans-serif';
+    const w = ctx.measureText(t).width + 40;
+    const cx = COURT.L + COURT.W/2;
+    rr(cx-w/2, COURT.T+COURT.H/2-78, w, 44, 10); ctx.fillStyle='rgba(0,0,0,0.7)'; ctx.fill();
+    text(t, cx, COURT.T+COURT.H/2-56, 24, '#ffe14d', 'center', true);
+  }
+  if(G.betweenPoints && G.big){
+    const t = G.big;
+    ctx.font = 'bold 28px "Microsoft JhengHei","微軟正黑體","Noto Sans CJK TC",sans-serif';
+    const w = Math.max(300, ctx.measureText(t).width + 50);
+    const cx = COURT.L + COURT.W/2, cy = COURT.T + COURT.H/2;
+    rr(cx-w/2, cy-40, w, 80, 12); ctx.fillStyle='rgba(0,0,0,0.78)'; ctx.fill();
+    text(t, cx, cy, 28, '#ffffff', 'center', true);
+  }
+  if(G.paused){
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(0,0,LW,LH);
+    text('暫停', LW/2, LH/2-60, 60, '#ffe14d', 'center', true);
+    text(mobileUI() ? '撳「繼續」繼續遊戲' : '撳「繼續」或者 P 繼續遊戲', LW/2, LH/2+5, mobileUI()?22:26, '#ffffff', 'center');
+  }
+}
+
+function drawMenuMobile(){
+  ctx.fillStyle='#14202b'; ctx.fillRect(0,0,LW,LH);
+  const titleY = layoutMode==='portrait' ? Math.max(56, LH*0.09) : 36;
+  text('Pickleball 遊戲', LW/2, titleY, layoutMode==='portrait' ? 40 : 34, '#ffe14d', 'center', true);
+  text('總經理，歡迎！請揀玩法：', LW/2, titleY + (layoutMode==='portrait'?46:34), layoutMode==='portrait'?24:20, '#ffffff', 'center');
+  for(const b of buttons){
+    if(b.visible() && (b.key==='m1'||b.key==='m2'||b.key==='m3')){
+      rr(b.x,b.y,b.w,b.h,12);
+      ctx.fillStyle='#2563a6'; ctx.fill();
+      ctx.lineWidth=2; ctx.strokeStyle='#9cc7ee'; ctx.stroke();
+      let lab = b.label;
+      if(b.key==='m3') lab = '同機兩人單打（建議電腦用）';
+      text(lab, b.x+b.w/2, b.y+b.h/2+1, Math.min(24, b.w/14), '#fff', 'center', true);
+    }
+  }
+  const m3 = buttons.find(b=>b.key==='m3');
+  const y = m3.y + m3.h + 28;
+  const lines = layoutMode==='portrait' ? [
+    '單打：你 對 電腦',
+    '雙打：你同電腦隊友，對兩個電腦',
+    '手機：左邊搖桿或拖場地移動',
+    '右邊大掣擊球／發球',
+    '電腦：方向鍵或 WASD 移動',
+    '空白鍵或滑鼠擊球',
+  ] : [
+    '單打：你 對 電腦　　雙打：你同隊友 對 兩個電腦',
+    '手機：搖桿或拖場地移動，大掣擊球／發球',
+    '電腦：方向鍵或 WASD，空白鍵或滑鼠擊球',
+  ];
+  let yy = y;
+  for(const l of lines){
+    if(yy > LH-16) break;
+    text(l, LW/2, yy, layoutMode==='portrait'?18:16, '#e6eef5', 'center');
+    yy += layoutMode==='portrait'?28:22;
+  }
+}
+function drawMenu(){
+  if(mobileUI()){ drawMenuMobile(); return; }
+  ctx.fillStyle='#14202b'; ctx.fillRect(0,0,LW,LH);
+  text('Pickleball 遊戲', LW/2, 110, 64, '#ffe14d', 'center', true);
+  text('總經理，歡迎！請揀玩法：', LW/2, 180, 30, '#ffffff', 'center');
+  for(const b of buttons){ if(b.visible() && b.y<600 && b.x>300 && b.x<900) drawButton(b); }
+  // 說明框
+  rr(190, 520, 900, 210, 14); ctx.fillStyle='#1b2c3b'; ctx.fill();
+  const lines = [
+    '單打：你 對 電腦，一對一。',
+    '雙打：你 同 電腦隊友，對 兩個電腦對手，場上共 4 個人。',
+    '同機兩人：單打，你用 W A S D，玩家2 用方向鍵，同一部電腦兩個人對打。',
+    '移動：方向鍵 或 W A S D　　擊球／發球：空白鍵 或 滑鼠　　暫停：P',
+  ];
+  let y=556;
+  for(const l of lines){ text(l, 220, y, 22, '#ffffff', 'left'); y+=42; }
+}
+
+function drawOver(){
+  drawPlay();
+  if(mobileUI()){
+    ctx.fillStyle='rgba(0,0,0,0.68)'; ctx.fillRect(0,0,LW,LH);
+    const w = G.winner;
+    let t;
+    if(G.mode==='singles') t = w===0 ? '你贏咗！' : (G.local2 ? '玩家2 贏咗！' : '電腦贏咗！');
+    else t = w===0 ? '你隊贏咗！' : '對手贏咗！';
+    text('完場', LW/2, LH*0.22, 32, '#ffffff', 'center', true);
+    text(t, LW/2, LH*0.32, layoutMode==='portrait'?48:42, '#ffe14d', 'center', true);
+    text('最後分數　' + G.score[0] + ' : ' + G.score[1], LW/2, LH*0.42, 26, '#ffffff', 'center');
+    for(const b of buttons){ if(b.visible() && (b.key==='again'||b.key==='overback')) drawButton(b); }
+    return;
+  }
+  ctx.fillStyle='rgba(0,0,0,0.65)'; ctx.fillRect(0,0,LW,LH);
+  const w = G.winner;
+  let t;
+  if(G.mode==='singles') t = w===0 ? '你贏咗！' : (G.local2 ? '玩家2 贏咗！' : '電腦贏咗！');
+  else t = w===0 ? '你隊贏咗！' : '對手贏咗！';
+  text('完場', LW/2, 200, 40, '#ffffff', 'center', true);
+  text(t, LW/2, 270, 64, '#ffe14d', 'center', true);
+  text('最後分數　' + G.score[0] + ' : ' + G.score[1], LW/2, 340, 32, '#ffffff', 'center');
+  for(const b of buttons){ if(b.visible() && b.y>=400) drawButton(b); }
+}
+
+function drawMobileTop(){
+  ctx.fillStyle='#1b2c3b';
+  ctx.fillRect(0,0,LW, layoutMode==='portrait' ? 84 : 50);
+  const modeTxt = G.mode==='doubles' ? '雙打' : (G.local2 ? '同機兩人' : '單打');
+  if(layoutMode==='portrait'){
+    text(modeTxt, 12, 22, 20, '#ffe14d', 'left', true);
+    let sc;
+    if(G.mode==='doubles') sc = '你隊 ' + G.score[0] + ' - ' + G.score[1] + ' - ' + G.serverIdx;
+    else sc = '你 ' + G.score[0] + ' : ' + G.score[1] + ' ' + (G.local2?'玩家2':'電腦');
+    text(sc, LW-12, 22, 24, '#ffffff', 'right', true);
+  }else{
+    let sc;
+    if(G.mode==='doubles') sc = modeTxt + '　你隊 ' + G.score[0] + ' - ' + G.score[1] + ' - ' + G.serverIdx;
+    else sc = modeTxt + '　你 ' + G.score[0] + ' : ' + G.score[1] + ' ' + (G.local2?'玩家2':'電腦');
+    text(sc, 12, 25, 22, '#ffffff', 'left', true);
+  }
+}
+function drawTouchControls(){
+  if(!mobileUI() || G.screen!=='play') return;
+  const j = touchUI.joy;
+  if(!j.active){ j.kx = j.bx; j.ky = j.by; }
+  ctx.beginPath(); ctx.arc(j.bx, j.by, j.R, 0, Math.PI*2);
+  ctx.fillStyle='rgba(255,255,255,0.10)'; ctx.fill();
+  ctx.lineWidth=3; ctx.strokeStyle='rgba(156,199,238,0.9)'; ctx.stroke();
+  ctx.beginPath(); ctx.arc(j.kx, j.ky, j.R*0.42, 0, Math.PI*2);
+  ctx.fillStyle = j.active ? '#7eb6ea' : '#3d6f9e'; ctx.fill();
+  text('移動', j.bx, j.by + j.R + 16, 16, '#d6e6f5', 'center', true);
+  const h = touchUI.hit;
+  let label = '擊球';
+  if(G.servePending && G.server && G.server.control==='p1') label = '發球';
+  ctx.beginPath(); ctx.arc(h.x, h.y, h.r, 0, Math.PI*2);
+  ctx.fillStyle = h.down ? '#f0b429' : '#e08a12'; ctx.fill();
+  ctx.lineWidth=4; ctx.strokeStyle='#ffe1a3'; ctx.stroke();
+  text(label, h.x, h.y, Math.max(22, h.r*0.46), '#1b1b1b', 'center', true);
+}
+function drawMobileButtons(){
+  for(const b of buttons){
+    if(!b.visible()) continue;
+    if(b.key==='pause'||b.key==='resume'||b.key==='restart'||b.key==='back'){
+      rr(b.x,b.y,b.w,b.h,8);
+      ctx.fillStyle='#2563a6'; ctx.fill();
+      ctx.lineWidth=2; ctx.strokeStyle='#9cc7ee'; ctx.stroke();
+      const lab = b.key==='back' ? '返回' : b.label;
+      text(lab, b.x+b.w/2, b.y+b.h/2+1, Math.min(18, b.w*0.28), '#fff', 'center', true);
+    }
+  }
+}
+function drawPlay(){
+  ctx.fillStyle='#14202b'; ctx.fillRect(0,0,LW,LH);
+  drawCourt();
+  drawBall();
+  drawPlayers();
+  if(mobileUI()){
+    drawMobileTop();
+    drawMobileButtons();
+    drawTouchControls();
+  }else{
+    drawHUD();
+    drawSideButtons();
+  }
+  drawOverlayMsg();
+  if(mobileUI() && G.screen==='play') drawTouchControls();
+}
+
+function render(){
+  if(G.screen==='menu') drawMenu();
+  else if(G.screen==='play') drawPlay();
+  else drawOver();
+}
+
+
+/* ===================== 版面：電腦／手機直向／手機橫向 ===================== */
+const touchUI = { joy:{active:false,id:null,bx:0,by:0,kx:0,ky:0,dx:0,dy:0,R:64},
+                  hit:{x:0,y:0,r:58,down:false,id:null},
+                  drag:{active:false,id:null,lx:0,ly:0,dx:0,dy:0} };
+function isCoarse(){
+  try { return window.matchMedia && window.matchMedia('(pointer: coarse)').matches; } catch(e){ return false; }
+}
+function viewSize(){
+  const vv = window.visualViewport;
+  const w = Math.round(vv ? vv.width : window.innerWidth);
+  const h = Math.round(vv ? vv.height : window.innerHeight);
+  return {w: Math.max(280, w), h: Math.max(280, h)};
+}
+function computeLayout(){
+  const v = viewSize();
+  const vw = v.w, vh = v.h;
+  const desktop = !isCoarse() && vw >= 980 && vh >= 600 && !forceMobileLayout;
+  if(desktop){
+    layoutMode = 'desktop';
+    LW = 1280; LH = 760;
+    COURT.H = 590; COURT.T = 50;
+    COURT.W = COURT.H*20/44; COURT.L = (LW-COURT.W)/2;
+  }else if(vw >= vh){
+    layoutMode = 'landscape';
+    LW = vw; LH = vh;
+    const top = 54;
+    const side = Math.max(118, Math.min(170, vw*0.20));
+    const availH = vh - top - 28;
+    const availW = vw - side*2 - 70;
+    let h = availH;
+    let w = h*20/44;
+    if(w > availW){ w = availW; h = w*44/20; }
+    COURT.H = h; COURT.W = w;
+    COURT.T = top + (availH-h)/2;
+    COURT.L = (vw - w)/2;
+    const R = Math.max(42, Math.min(62, Math.min(side*0.42, vh*0.17)));
+    touchUI.joy.R = R;
+    touchUI.joy.bx = side/2;
+    touchUI.joy.by = vh - R - 22;
+    touchUI.hit.r = Math.max(40, Math.min(58, R*0.95));
+    touchUI.hit.x = vw - side/2;
+    touchUI.hit.y = vh - touchUI.hit.r - 26;
+  }else{
+    layoutMode = 'portrait';
+    LW = vw; LH = vh;
+    const top = 86;
+    const bottom = Math.max(156, Math.min(200, vh*0.23));
+    const availH = vh - top - bottom - 8;
+    const availW = vw - 78;
+    let h = availH - 6;
+    let w = h*20/44;
+    if(w > availW){ w = availW; h = w*44/20; }
+    COURT.H = h; COURT.W = w;
+    COURT.T = top + Math.max(0, (availH-h)/2);
+    COURT.L = (vw - w)/2;
+    const R = Math.max(46, Math.min(66, bottom*0.34));
+    touchUI.joy.R = R;
+    touchUI.joy.bx = vw*0.27;
+    touchUI.joy.by = vh - bottom/2;
+    touchUI.hit.r = Math.max(44, Math.min(62, R*0.98));
+    touchUI.hit.x = vw*0.74;
+    touchUI.hit.y = vh - bottom/2;
+  }
+  S = COURT.H/44;
+  placeButtons();
+}
+let forceMobileLayout = false;
+function mobileUI(){ return layoutMode !== 'desktop'; }
+
+function placeButtons(){
+  const B = buttons;
+  const byLabel = (lab) => B.filter(b => b.key === lab);
+  if(layoutMode === 'desktop'){
+    setBtn('m1', 400, 230, 480, 76);
+    setBtn('m2', 400, 325, 480, 76);
+    setBtn('m3', 400, 420, 480, 70);
+    setBtn('pause', 975, 40, 285, 64);
+    setBtn('resume', 975, 40, 285, 64);
+    setBtn('restart', 975, 124, 285, 64);
+    setBtn('back', 975, 208, 285, 64);
+    setBtn('again', 400, 410, 480, 70);
+    setBtn('overback', 400, 500, 480, 70);
+    return;
+  }
+  const mw = Math.min(LW - 28, 460);
+  const mx = (LW - mw)/2;
+  if(layoutMode === 'portrait'){
+    const bh = Math.max(58, Math.min(76, LH*0.085));
+    const y0 = Math.max(150, LH*0.24);
+    setBtn('m1', mx, y0, mw, bh);
+    setBtn('m2', mx, y0 + bh + 16, mw, bh);
+    setBtn('m3', mx, y0 + (bh + 16)*2, mw, bh);
+  }else{
+    const bh = Math.max(46, Math.min(62, LH*0.14));
+    const y0 = 92;
+    setBtn('m1', mx, y0, mw, bh);
+    setBtn('m2', mx, y0 + bh + 10, mw, bh);
+    setBtn('m3', mx, y0 + (bh + 10)*2, mw, bh);
+  }
+  // 遊戲中頂部細掣
+  const gap = 8;
+  const bw = Math.min(150, (LW - 16 - gap*2)/3);
+  const bh2 = layoutMode === 'portrait' ? 40 : 36;
+  const total = bw*3 + gap*2;
+  const x0 = LW - 8 - total;
+  const yb = layoutMode === 'portrait' ? 42 : 8;
+  setBtn('pause', x0, yb, bw, bh2);
+  setBtn('resume', x0, yb, bw, bh2);
+  setBtn('restart', x0 + bw + gap, yb, bw, bh2);
+  setBtn('back', x0 + (bw + gap)*2, yb, bw, bh2);
+  const ow = Math.min(LW - 40, 420);
+  const ox = (LW - ow)/2;
+  setBtn('again', ox, LH*0.52, ow, 64);
+  setBtn('overback', ox, LH*0.52 + 80, ow, 64);
+}
+function setBtn(key,x,y,w,h){
+  for(const b of buttons){ if(b.key===key){ b.x=x; b.y=y; b.w=w; b.h=h; } }
+}
+
+/* ===================== 按鈕 ===================== */
+buttons.push({key:'m1',x:400,y:230,w:480,h:76,label:'單打（你 對 電腦）',fn:()=>newGame('singles',false),visible:()=>G.screen==='menu'});
+buttons.push({key:'m2',x:400,y:325,w:480,h:76,label:'雙打（你同隊友 對 兩個電腦）',fn:()=>newGame('doubles',false),visible:()=>G.screen==='menu'});
+buttons.push({key:'m3',x:400,y:420,w:480,h:70,label:'同機兩人單打（W A S D 對 方向鍵）',fn:()=>newGame('singles',true),visible:()=>G.screen==='menu'});
+
+buttons.push({key:'pause',x:975,y:40,w:285,h:64,label:'暫停',fn:()=>{ if(G.screen==='play') G.paused=!G.paused; },visible:()=>G.screen==='play' && !G.paused});
+buttons.push({key:'resume',x:975,y:40,w:285,h:64,label:'繼續',fn:()=>{ G.paused=false; },visible:()=>G.screen==='play' && G.paused});
+buttons.push({key:'restart',x:975,y:124,w:285,h:64,label:'重新開始',fn:()=>newGame(G.mode,G.local2),visible:()=>G.screen==='play'});
+buttons.push({key:'back',x:975,y:208,w:285,h:64,label:'返回揀單打／雙打',fn:()=>{G.screen='menu';G.paused=false;},visible:()=>G.screen==='play'});
+
+buttons.push({key:'again',x:400,y:410,w:480,h:70,label:'再玩一局',fn:()=>newGame(G.mode,G.local2),visible:()=>G.screen==='over'});
+buttons.push({key:'overback',x:400,y:500,w:480,h:70,label:'返回揀單打／雙打',fn:()=>{G.screen='menu';G.paused=false;},visible:()=>G.screen==='over'});
+
+/* ===================== 迴圈 ===================== */
+let last = performance.now();
+function loop(now){
+  let dt = Math.min(0.05, (now-last)/1000); last = now;
+  // 細步模擬
+  const steps = 3, h = dt/steps;
+  for(let i=0;i<steps;i++) update(h);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// 測試用
+relayout();
+window.PB = { G, newGame, doServe, humanAction, update, buttons, relayout, touchUI, get layoutMode(){return layoutMode;} };
+</script>
+</body>
+</html>
